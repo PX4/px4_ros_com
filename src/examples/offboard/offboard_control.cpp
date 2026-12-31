@@ -42,6 +42,8 @@
 #include <px4_msgs/msg/trajectory_setpoint.hpp>
 #include <px4_msgs/msg/vehicle_command.hpp>
 #include <px4_msgs/msg/vehicle_control_mode.hpp>
+#include <px4_msgs/msg/vehicle_local_position.hpp>
+#include <px4_msgs/msg/vehicle_status.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <stdint.h>
 
@@ -61,6 +63,34 @@ public:
 		offboard_control_mode_publisher_ = this->create_publisher<OffboardControlMode>("/fmu/in/offboard_control_mode", 10);
 		trajectory_setpoint_publisher_ = this->create_publisher<TrajectorySetpoint>("/fmu/in/trajectory_setpoint", 10);
 		vehicle_command_publisher_ = this->create_publisher<VehicleCommand>("/fmu/in/vehicle_command", 10);
+
+		auto qos = rclcpp::SensorDataQoS();
+		auto status_cb = [this](const VehicleStatus::UniquePtr msg) {
+			const bool is_offboard = (msg->nav_state == VehicleStatus::NAVIGATION_STATE_OFFBOARD);
+			if (is_offboard && !in_offboard_) {
+				if (had_offboard_) {
+					// Re-entered Offboard after an interruption: re-anchor on a fresh local position
+					needs_reanchor_ = true;
+					reentry_timestamp_ = msg->timestamp;
+					hold_valid_ = false;
+				}
+				had_offboard_ = true;
+			}
+			in_offboard_ = is_offboard;
+		};
+		vehicle_status_sub_ = this->create_subscription<VehicleStatus>("/fmu/out/vehicle_status", qos, status_cb);
+		vehicle_status_sub_v1_ = this->create_subscription<VehicleStatus>("/fmu/out/vehicle_status_v1", qos, status_cb);
+
+		auto pos_cb = [this](const VehicleLocalPosition::UniquePtr msg) {
+			if (msg->xy_valid && msg->z_valid) {
+				last_pos_timestamp_ = msg->timestamp;
+				last_pos_ = {msg->x, msg->y, msg->z};
+				last_heading_ = msg->heading;
+				has_valid_pos_ = true;
+			}
+		};
+		local_pos_sub_ = this->create_subscription<VehicleLocalPosition>("/fmu/out/vehicle_local_position", qos, pos_cb);
+		local_pos_sub_v1_ = this->create_subscription<VehicleLocalPosition>("/fmu/out/vehicle_local_position_v1", qos, pos_cb);
 
 		offboard_setpoint_counter_ = 0;
 
@@ -95,6 +125,22 @@ private:
 	rclcpp::Publisher<OffboardControlMode>::SharedPtr offboard_control_mode_publisher_;
 	rclcpp::Publisher<TrajectorySetpoint>::SharedPtr trajectory_setpoint_publisher_;
 	rclcpp::Publisher<VehicleCommand>::SharedPtr vehicle_command_publisher_;
+	rclcpp::Subscription<VehicleStatus>::SharedPtr vehicle_status_sub_;
+	rclcpp::Subscription<VehicleStatus>::SharedPtr vehicle_status_sub_v1_;
+	rclcpp::Subscription<VehicleLocalPosition>::SharedPtr local_pos_sub_;
+	rclcpp::Subscription<VehicleLocalPosition>::SharedPtr local_pos_sub_v1_;
+
+	bool in_offboard_{false};
+	bool had_offboard_{false};
+	bool needs_reanchor_{false};
+	bool hold_valid_{false};
+	bool has_valid_pos_{false};
+	uint64_t reentry_timestamp_{0};
+	uint64_t last_pos_timestamp_{0};
+	std::array<float, 3> last_pos_{0.0f, 0.0f, -5.0f};
+	std::array<float, 3> hold_pos_{0.0f, 0.0f, -5.0f};
+	float last_heading_{-3.14f};
+	float hold_yaw_{-3.14f};
 
 	std::atomic<uint64_t> timestamp_;   //!< common synced timestamped
 
@@ -149,8 +195,21 @@ void OffboardControl::publish_offboard_control_mode()
 void OffboardControl::publish_trajectory_setpoint()
 {
 	TrajectorySetpoint msg{};
-	msg.position = {0.0, 0.0, -5.0};
-	msg.yaw = -3.14; // [-PI:PI]
+	if (needs_reanchor_) {
+		if (!hold_valid_) {
+			if (!has_valid_pos_ || last_pos_timestamp_ < reentry_timestamp_) {
+				return; // wait for a fresh valid position sample after Offboard re-entry
+			}
+			hold_pos_ = last_pos_;
+			hold_yaw_ = last_heading_;
+			hold_valid_ = true;
+		}
+		msg.position = hold_pos_;
+		msg.yaw = hold_yaw_;
+	} else {
+		msg.position = {0.0, 0.0, -5.0};
+		msg.yaw = -3.14; // [-PI:PI]
+	}
 	msg.timestamp = this->get_clock()->now().nanoseconds() / 1000;
 	trajectory_setpoint_publisher_->publish(msg);
 }
